@@ -98,7 +98,17 @@ function main() {
     process.exit(1);
   }
 
-  const skillDir = path.resolve(skillDirArg);
+  let skillDir;
+  try {
+    skillDir = fs.realpathSync(path.resolve(skillDirArg));
+  } catch {
+    console.error(`Error: Cannot resolve path: ${skillDirArg}`);
+    process.exit(1);
+  }
+  if (!fs.statSync(skillDir).isDirectory()) {
+    console.error(`Error: Not a directory: ${skillDir}`);
+    process.exit(1);
+  }
   const skillFile = path.join(skillDir, 'SKILL.md');
   const skillName = path.basename(skillDir).replace(/-/g, '_');
 
