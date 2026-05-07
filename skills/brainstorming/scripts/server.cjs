@@ -148,10 +148,25 @@ function handleRequest(req, res) {
       res.end('Not found');
       return;
     }
-    const ext = path.extname(filePath).toLowerCase();
+    // Reject symlinks that escape SCREEN_DIR
+    let realFilePath;
+    try {
+      realFilePath = fs.realpathSync(filePath);
+      const realScreenDir = fs.realpathSync(SCREEN_DIR);
+      if (!realFilePath.startsWith(realScreenDir + path.sep) && realFilePath !== realScreenDir) {
+        res.writeHead(403);
+        res.end('Forbidden');
+        return;
+      }
+    } catch {
+      res.writeHead(403);
+      res.end('Forbidden');
+      return;
+    }
+    const ext = path.extname(realFilePath).toLowerCase();
     const contentType = MIME_TYPES[ext] || 'application/octet-stream';
     res.writeHead(200, { 'Content-Type': contentType });
-    res.end(fs.readFileSync(filePath));
+    res.end(fs.readFileSync(realFilePath));
   } else {
     res.writeHead(404);
     res.end('Not found');
@@ -219,18 +234,35 @@ function handleUpgrade(req, socket) {
   socket.on('error', () => clients.delete(socket));
 }
 
+const MAX_EVENTS_FILE_SIZE = 10 * 1024 * 1024; // 10MB
+
 function handleMessage(text) {
-  let event;
+  let raw;
   try {
-    event = JSON.parse(text);
-  } catch (e) {
-    console.error('Failed to parse WebSocket message:', e.message);
+    raw = JSON.parse(text);
+  } catch {
+    console.error('Failed to parse WebSocket message');
     return;
   }
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return;
+  // Sanitize to a known-safe shape to prevent prototype pollution
+  const event = Object.assign(Object.create(null), {
+    type:      typeof raw.type === 'string'   ? raw.type      : undefined,
+    text:      typeof raw.text === 'string'   ? raw.text      : undefined,
+    choice:    typeof raw.choice === 'string' ? raw.choice    : undefined,
+    id:        typeof raw.id === 'string' || raw.id === null ? raw.id : undefined,
+    value:     typeof raw.value === 'string'  ? raw.value     : undefined,
+    timestamp: typeof raw.timestamp === 'number' ? raw.timestamp : undefined,
+  });
   touchActivity();
   console.log(JSON.stringify({ source: 'user-event', ...event }));
   if (event.choice) {
     const eventsFile = path.join(SCREEN_DIR, '.events');
+    try {
+      if (fs.existsSync(eventsFile) && fs.statSync(eventsFile).size > MAX_EVENTS_FILE_SIZE) {
+        fs.truncateSync(eventsFile, 0);
+      }
+    } catch { /* ignore stat errors */ }
     fs.appendFileSync(eventsFile, JSON.stringify(event) + '\n');
   }
 }
@@ -258,7 +290,7 @@ const debounceTimers = new Map();
 // ========== Server Startup ==========
 
 function startServer() {
-  if (!fs.existsSync(SCREEN_DIR)) fs.mkdirSync(SCREEN_DIR, { recursive: true });
+  if (!fs.existsSync(SCREEN_DIR)) fs.mkdirSync(SCREEN_DIR, { recursive: true, mode: 0o700 });
 
   // Track known files to distinguish new screens from updates.
   // macOS fs.watch reports 'rename' for both new files and overwrites,
@@ -278,13 +310,17 @@ function startServer() {
       debounceTimers.delete(filename);
       const filePath = path.join(SCREEN_DIR, filename);
 
-      if (!fs.existsSync(filePath)) return; // file was deleted
+      // Use try-catch instead of existsSync to avoid TOCTOU race
+      try {
+        fs.accessSync(filePath, fs.constants.R_OK);
+      } catch { return; } // file was deleted or unreadable
+
       touchActivity();
 
       if (!knownFiles.has(filename)) {
         knownFiles.add(filename);
         const eventsFile = path.join(SCREEN_DIR, '.events');
-        if (fs.existsSync(eventsFile)) fs.unlinkSync(eventsFile);
+        try { if (fs.existsSync(eventsFile)) fs.unlinkSync(eventsFile); } catch { /* ignore */ }
         console.log(JSON.stringify({ type: 'screen-added', file: filePath }));
       } else {
         console.log(JSON.stringify({ type: 'screen-updated', file: filePath }));
@@ -321,6 +357,9 @@ function startServer() {
   lifecycleCheck.unref();
 
   server.listen(PORT, HOST, () => {
+    if (HOST !== '127.0.0.1' && HOST !== 'localhost') {
+      console.error('Warning: Server is bound to a non-localhost address over plain HTTP (no TLS). Ensure a trusted network or add a TLS proxy.');
+    }
     const info = JSON.stringify({
       type: 'server-started', port: Number(PORT), host: HOST,
       url_host: URL_HOST, url: 'http://' + URL_HOST + ':' + PORT,
